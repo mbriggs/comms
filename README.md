@@ -9,7 +9,11 @@ Claude Code already speaks a local Unix domain socket protocol (`~/.claude/sessi
 Paste this prompt into Claude Code, Antigravity, or Codex CLI:
 
 ```text
-Inspect the remote repository https://github.com/mbriggs/comms (clone it to a temporary directory or read README.md, cmd/comms/main.go, protocol/, inbox/, mcp/, hook/, and install/ via gh or git). Explain to me how comms works and how it would help my workflow across the coding agents I use. Be specific about what it installs on my machine, what stays local, and two concrete ways I could use it between parallel sessions on the same repo or git worktrees.
+Inspect https://github.com/mbriggs/comms and explain to me how comms
+works and how it would help my workflow across the coding agents I use.
+Be specific about what it installs on my machine, what stays local, and
+two concrete ways I could use it between parallel sessions on the same
+repo or git worktrees.
 ```
 
 ## How comms connects the three tools
