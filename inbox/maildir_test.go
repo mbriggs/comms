@@ -1,0 +1,130 @@
+package inbox
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestMaildirDeliverDrainAndWait(t *testing.T) {
+	t.Parallel()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+
+	if err := store.Deliver(pid, Message{From: "uds:/tmp/a.sock", FromName: "alpha", Body: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := store.Deliver(pid, Message{From: "uds:/tmp/b.sock", FromName: "beta", Body: "second"}); err != nil {
+		t.Fatal(err)
+	}
+
+	peeked, err := store.Peek(pid)
+	if err != nil || len(peeked) != 2 {
+		t.Fatalf("Peek = (%d, %v), want 2", len(peeked), err)
+	}
+
+	drained, err := store.Drain(pid)
+	if err != nil || len(drained) != 2 {
+		t.Fatalf("Drain = (%d, %v), want 2", len(drained), err)
+	}
+	if drained[0].Body != "first" || drained[1].Body != "second" {
+		t.Fatalf("unexpected order: %+v", drained)
+	}
+
+	// Second drain must be empty.
+	again, err := store.Drain(pid)
+	if err != nil || len(again) != 0 {
+		t.Fatalf("second Drain = (%d, %v), want 0", len(again), err)
+	}
+
+	// Wait wakes up when a message is delivered concurrently.
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		_ = store.Deliver(pid, Message{From: "uds:/tmp/c.sock", Body: "async reply"})
+	}()
+
+	waited, err := store.Wait(context.Background(), pid, 2*time.Second)
+	if err != nil || len(waited) != 1 || waited[0].Body != "async reply" {
+		t.Fatalf("Wait = (%+v, %v), want 1 'async reply'", waited, err)
+	}
+}
+
+func TestResolveMCPPIDByBindingAndCWD(t *testing.T) {
+	t.Parallel()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	if err := store.RegisterLocalSession(LocalSession{
+		MCPPID:    pid,
+		Harness:   "agy",
+		CWD:       "/workspace/demo",
+		Name:      "demo-01",
+		StartedAt: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.ResolveMCPPID("agy", "conv-123", "/workspace/demo", 0)
+	if err != nil || got != pid {
+		t.Fatalf("ResolveMCPPID = (%d, %v), want %d", got, err, pid)
+	}
+
+	// Subsequent lookup hits cached conversation binding even with empty cwd.
+	got2, err := store.ResolveMCPPID("agy", "conv-123", "", 0)
+	if err != nil || got2 != pid {
+		t.Fatalf("cached ResolveMCPPID = (%d, %v), want %d", got2, err, pid)
+	}
+}
+
+func TestPruneReapsDeadPIDsAndTrimsCur(t *testing.T) {
+	t.Parallel()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dead PID inbox + session + binding should all be reaped.
+	deadPID := 999999
+	if err := store.Deliver(deadPID, Message{From: "uds:/tmp/x.sock", Body: "orphan"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.RegisterLocalSession(LocalSession{MCPPID: deadPID, Harness: "agy", CWD: "/tmp"})
+	_ = store.BindConversation("dead-conv", deadPID)
+
+	// Live PID with 5 drained messages in cur/ should be trimmed to MaxCurMessages=2.
+	livePID := os.Getpid()
+	for i := range 5 {
+		if err := store.Deliver(livePID, Message{
+			From:       "uds:/tmp/a.sock",
+			Body:       "msg",
+			ReceivedAt: int64(1000 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Drain(livePID); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := store.Prune(PruneOptions{
+		MaxCurMessages: 2,
+		MaxMessageAge:  24 * time.Hour,
+		MaxTmpAge:      5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if stats.DeadInboxes != 1 || stats.DeadSessions != 1 || stats.DeadBindings != 1 {
+		t.Fatalf("expected 1 dead inbox/session/binding, got %+v", stats)
+	}
+	if stats.PrunedCur != 3 {
+		t.Fatalf("expected 3 cur messages pruned, got %+v", stats)
+	}
+}
