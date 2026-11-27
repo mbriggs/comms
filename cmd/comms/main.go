@@ -12,11 +12,11 @@ import (
 	"syscall"
 	"text/tabwriter"
 
-	"github.com/mbriggs-jane/comms/hook"
-	"github.com/mbriggs-jane/comms/inbox"
-	"github.com/mbriggs-jane/comms/install"
-	"github.com/mbriggs-jane/comms/mcp"
-	"github.com/mbriggs-jane/comms/protocol"
+	"github.com/mbriggs/comms/hook"
+	"github.com/mbriggs/comms/inbox"
+	"github.com/mbriggs/comms/install"
+	"github.com/mbriggs/comms/mcp"
+	"github.com/mbriggs/comms/protocol"
 )
 
 func main() {

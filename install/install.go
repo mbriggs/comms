@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mbriggs-jane/comms/skills"
+	"github.com/mbriggs/comms/skills"
 )
 
 // Options configures where comms installs its harness integrations.

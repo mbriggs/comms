@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mbriggs-jane/comms/protocol"
+	"github.com/mbriggs/comms/protocol"
 )
 
 func TestMCPStdioAndUDSInboxEndToEnd(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mbriggs-jane/comms/protocol"
+	"github.com/mbriggs/comms/protocol"
 )
 
 // DefaultRoot returns ~/.comms (overridable via COMMS_HOME).

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mbriggs-jane/comms/inbox"
-	"github.com/mbriggs-jane/comms/protocol"
+	"github.com/mbriggs/comms/inbox"
+	"github.com/mbriggs/comms/protocol"
 )
 
 const (
