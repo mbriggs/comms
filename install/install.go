@@ -128,8 +128,10 @@ func installCodex(opts Options) ([]string, error) {
 	}
 
 	// 2. Hooks (~/.codex/hooks.json, preserving symlinks and existing hooks)
-	hooksPath := resolveSymlinkTarget(filepath.Join(codexDir, "hooks.json"))
-	if err := mergeCodexHooks(hooksPath, opts.BinPath, opts.DryRun); err != nil {
+	hooksOrig := filepath.Join(codexDir, "hooks.json")
+	hooksPath := resolveSymlinkTarget(hooksOrig)
+	hooksBin := portableBinIfSymlink(hooksOrig, hooksPath, opts.BinPath)
+	if err := mergeCodexHooks(hooksPath, hooksBin, opts.DryRun); err != nil {
 		return nil, fmt.Errorf("merge %s: %w", hooksPath, err)
 	}
 	if opts.DryRun {
@@ -139,8 +141,10 @@ func installCodex(opts Options) ([]string, error) {
 	}
 
 	// 3. MCP server in ~/.codex/config.toml (preserving symlinks and existing sections)
-	configPath := resolveSymlinkTarget(filepath.Join(codexDir, "config.toml"))
-	if err := mergeCodexConfigTOML(configPath, opts.BinPath, opts.DryRun); err != nil {
+	configOrig := filepath.Join(codexDir, "config.toml")
+	configPath := resolveSymlinkTarget(configOrig)
+	configBin := portableBinIfSymlink(configOrig, configPath, opts.BinPath)
+	if err := mergeCodexConfigTOML(configPath, configBin, opts.DryRun); err != nil {
 		return nil, fmt.Errorf("merge %s: %w", configPath, err)
 	}
 	if opts.DryRun {
@@ -173,7 +177,7 @@ func mergeCodexHooks(path, binPath string, dryRun bool) error {
 	}
 
 	for eventName, subEvent := range events {
-		cmd := fmt.Sprintf("%q hook codex %s", binPath, subEvent)
+		cmd := formatHookCmd(binPath, "codex", subEvent)
 		entry := map[string]any{
 			"hooks": []any{
 				map[string]any{
@@ -230,7 +234,9 @@ func isCommsHookEntry(item any) bool {
 }
 
 func installClaude(opts Options) ([]string, error) {
-	settingsPath := resolveSymlinkTarget(filepath.Join(opts.HomeDir, ".claude", "settings.json"))
+	settingsOrig := filepath.Join(opts.HomeDir, ".claude", "settings.json")
+	settingsPath := resolveSymlinkTarget(settingsOrig)
+	claudeBin := portableBinIfSymlink(settingsOrig, settingsPath, opts.BinPath)
 	doc := map[string]any{}
 	if data, err := os.ReadFile(settingsPath); err == nil && len(strings.TrimSpace(string(data))) > 0 {
 		if err := json.Unmarshal(data, &doc); err != nil {
@@ -246,7 +252,7 @@ func installClaude(opts Options) ([]string, error) {
 		doc["hooks"] = hooksMap
 	}
 
-	cmd := fmt.Sprintf("%q hook claude user-prompt-submit", opts.BinPath)
+	cmd := formatHookCmd(claudeBin, "claude", "user-prompt-submit")
 	entry := map[string]any{
 		"hooks": []any{
 			map[string]any{
@@ -345,6 +351,22 @@ func resolveSymlinkTarget(path string) string {
 		return path
 	}
 	return resolved
+}
+
+// portableBinIfSymlink returns bare "comms" when editing a symlinked dotfile so
+// shared cross-machine configs never hardcode a host-specific path like /Users/<name>/.
+func portableBinIfSymlink(origPath, resolvedPath, binPath string) string {
+	if resolvedPath != origPath {
+		return "comms"
+	}
+	return binPath
+}
+
+func formatHookCmd(binPath, harness, subEvent string) string {
+	if binPath == "comms" {
+		return fmt.Sprintf("comms hook %s %s", harness, subEvent)
+	}
+	return fmt.Sprintf("%q hook %s %s", binPath, harness, subEvent)
 }
 
 func mustJSON(v any) string {

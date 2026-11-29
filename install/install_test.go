@@ -104,13 +104,22 @@ func TestInstallIdempotentAndPreservesSymlinks(t *testing.T) {
 		t.Fatalf("expected 2 SessionStart hooks (rex + comms), got %d: %s", len(ss), string(hooksData))
 	}
 
-	// config.toml must have exactly one [mcp_servers.comms] section.
+	// config.toml must have exactly one [mcp_servers.comms] section with portable command="comms" (symlinked dotfile).
 	cfgData, err := os.ReadFile(realConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if count := strings.Count(string(cfgData), "[mcp_servers.comms]"); count != 1 {
 		t.Fatalf("expected 1 [mcp_servers.comms] section, got %d:\n%s", count, string(cfgData))
+	}
+	if !strings.Contains(string(cfgData), `command = "comms"`) {
+		t.Fatalf("expected portable command = \"comms\" in symlinked config.toml:\n%s", string(cfgData))
+	}
+	if strings.Contains(string(hooksData), "/usr/local/bin/comms") {
+		t.Fatalf("expected portable comms command in symlinked hooks.json:\n%s", string(hooksData))
+	}
+	if strings.Contains(string(claudeData), "/usr/local/bin/comms") {
+		t.Fatalf("expected portable comms command in symlinked claude settings.json:\n%s", string(claudeData))
 	}
 
 	// Agy plugin files must all exist.
