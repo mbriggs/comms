@@ -224,3 +224,102 @@ func TestClaudeHookPopulatesTaskDetail(t *testing.T) {
 		t.Fatalf("got Detail=%q Tempo=%q, want prompt summary + active", rec.Detail, rec.Tempo)
 	}
 }
+
+func TestAgyStopRearmsWatcherWhenArmedAndInactive(t *testing.T) {
+	t.Parallel()
+	sessionsDir := t.TempDir()
+	commsRoot := t.TempDir()
+	store, err := inbox.Open(commsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	_ = store.RegisterLocalSession(inbox.LocalSession{
+		MCPPID:    pid,
+		Harness:   "agy",
+		CWD:       "/repo/app",
+		Name:      "app-01",
+		StartedAt: time.Now().UnixMilli(),
+	})
+	_ = protocol.WriteSession(sessionsDir, protocol.SessionRecord{
+		PID:                 pid,
+		SessionID:           "s-watch",
+		CWD:                 "/repo/app",
+		Name:                "app-01",
+		Status:              "busy",
+		MessagingSocketPath: "/tmp/cc-socks/watch.sock",
+		PeerProtocol:        1,
+	})
+	_ = store.BindConversation("conv-watch", pid)
+	cfg := Config{SessionsDir: sessionsDir, CommsRoot: commsRoot}
+
+	// 1. Not armed yet -> Stop returns {} (no re-arm).
+	var out bytes.Buffer
+	if err := Run("agy", "stop", strings.NewReader(`{"conversationId":"conv-watch","terminationReason":"NO_TOOL_CALL"}`), &out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "continue") {
+		t.Fatalf("unarmed session should not re-arm: %s", out.String())
+	}
+
+	// 2. Armed and active -> Stop returns {} (no re-arm).
+	release, err := store.AcquireWatch(pid, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := Run("agy", "stop", strings.NewReader(`{"conversationId":"conv-watch","terminationReason":"NO_TOOL_CALL"}`), &out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "continue") {
+		t.Fatalf("active watcher should not trigger re-arm: %s", out.String())
+	}
+
+	// 3. Armed and inactive (watcher exited) -> Stop asks to re-arm.
+	release()
+	out.Reset()
+	if err := Run("agy", "stop", strings.NewReader(`{"conversationId":"conv-watch","terminationReason":"NO_TOOL_CALL"}`), &out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"decision":"continue"`) || !strings.Contains(out.String(), "comms watch --once --agy") {
+		t.Fatalf("expected stop re-arm continuation, got: %s", out.String())
+	}
+
+	// 4. ContinuationActive=true -> Stop does not loop.
+	out.Reset()
+	if err := Run("agy", "stop", strings.NewReader(`{"conversationId":"conv-watch","terminationReason":"NO_TOOL_CALL","continuationActive":true}`), &out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "continue") {
+		t.Fatalf("continuationActive should prevent loop: %s", out.String())
+	}
+}
+
+func TestCodexSessionStartRecordsHarnessSessionID(t *testing.T) {
+	t.Parallel()
+	sessionsDir := t.TempDir()
+	commsRoot := t.TempDir()
+	store, err := inbox.Open(commsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	_ = store.RegisterLocalSession(inbox.LocalSession{
+		MCPPID:    pid,
+		Harness:   "codex",
+		CWD:       "/repo/codex",
+		StartedAt: time.Now().UnixMilli(),
+	})
+
+	var out bytes.Buffer
+	if err := Run("codex", "session-start", strings.NewReader(`{"session_id":"cx-thread-77","cwd":"/repo/codex"}`), &out, Config{
+		SessionsDir: sessionsDir,
+		CommsRoot:   commsRoot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := store.GetLocalSession(pid)
+	if err != nil || ls.HarnessSessionID != "cx-thread-77" {
+		t.Fatalf("HarnessSessionID = %q (err=%v), want cx-thread-77", ls.HarnessSessionID, err)
+	}
+}

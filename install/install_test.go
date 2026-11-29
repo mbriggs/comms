@@ -118,11 +118,16 @@ func TestInstallIdempotentAndPreservesSymlinks(t *testing.T) {
 		".gemini/config/plugins/comms/plugin.json",
 		".gemini/config/plugins/comms/mcp_config.json",
 		".gemini/config/plugins/comms/hooks.json",
+		".gemini/config/plugins/comms/rules/AGENTS.md",
 		".gemini/config/plugins/comms/skills/comms/SKILL.md",
 		".codex/skills/comms/SKILL.md",
 	} {
 		if _, err := os.Stat(filepath.Join(home, rel)); err != nil {
 			t.Fatalf("missing installed file %s: %v", rel, err)
 		}
+	}
+	rulesData, err := os.ReadFile(filepath.Join(home, ".gemini/config/plugins/comms/rules/AGENTS.md"))
+	if err != nil || !strings.Contains(string(rulesData), "comms watch --once --agy") {
+		t.Fatalf("unexpected agy rules/AGENTS.md: %q (err=%v)", string(rulesData), err)
 	}
 }

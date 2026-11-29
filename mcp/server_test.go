@@ -312,3 +312,90 @@ func TestDiscoveryByProjectWorktreeAndTaskStatus(t *testing.T) {
 	_ = inW.Close()
 	<-done
 }
+
+func TestCodexIdlePushInvokesCodexQueue(t *testing.T) {
+	t.Parallel()
+	base, err := os.MkdirTemp("/tmp", "comms-codex-push-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	sessionsDir := filepath.Join(base, "sessions")
+	socksDir := filepath.Join(base, "socks")
+	commsRoot := filepath.Join(base, "comms")
+
+	type nudgeCall struct {
+		threadID string
+		message  string
+	}
+	nudges := make(chan nudgeCall, 2)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = outR.Close()
+	})
+
+	srv, err := NewServer(Options{
+		Harness:     "codex",
+		CWD:         "/tmp/project",
+		Name:        "codex-test",
+		SessionsDir: sessionsDir,
+		SocksDir:    socksDir,
+		CommsRoot:   commsRoot,
+		In:          inR,
+		Out:         outW,
+		CodexQueueFn: func(_ context.Context, threadID, message string) error {
+			nudges <- nudgeCall{threadID: threadID, message: message}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(srv.Cleanup)
+
+	pid := srv.Session().PID
+	if err := srv.store.SetHarnessSessionID(pid, "codex-thread-abc"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. When busy, inbound message must NOT call codex queue.
+	rec := srv.Session()
+	rec.Status = "busy"
+	if err := protocol.WriteSession(sessionsDir, rec); err != nil {
+		t.Fatal(err)
+	}
+	srv.handleInboundUser(protocol.UserFrame{
+		From:    "uds:/tmp/cc-socks/1.sock",
+		Message: protocol.MessageContent{Content: "hello while busy"},
+	})
+	select {
+	case got := <-nudges:
+		t.Fatalf("unexpected nudge while busy: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 2. When idle, inbound message triggers codex queue with safe nudge (not raw body).
+	rec.Status = "idle"
+	if err := protocol.WriteSession(sessionsDir, rec); err != nil {
+		t.Fatal(err)
+	}
+	srv.handleInboundUser(protocol.UserFrame{
+		From:    "uds:/tmp/cc-socks/1.sock",
+		Message: protocol.MessageContent{Content: "secret untrusted peer payload"},
+	})
+	select {
+	case got := <-nudges:
+		if got.threadID != "codex-thread-abc" {
+			t.Fatalf("threadID = %q, want codex-thread-abc", got.threadID)
+		}
+		if strings.Contains(got.message, "secret untrusted peer payload") {
+			t.Fatalf("nudge must not contain raw peer payload: %q", got.message)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for codex queue nudge")
+	}
+}

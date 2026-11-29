@@ -37,6 +37,8 @@ func main() {
 		err = cmdSend(os.Args[2:])
 	case "inbox":
 		err = cmdInbox(os.Args[2:])
+	case "watch":
+		err = cmdWatch(os.Args[2:])
 	case "install":
 		err = cmdInstall(os.Args[2:])
 	case "prune":
@@ -67,6 +69,7 @@ Usage:
   comms list [--project <name>] [--here] [--json]
   comms send <target> <message>
   comms inbox [--pid <mcp_pid>]
+  comms watch [--once] [--agy] [--pid <mcp_pid>] [--timeout <duration>] [--json]
   comms install [--dry-run] [--bin <path>]
   comms prune
   comms status
@@ -277,6 +280,77 @@ func cmdInbox(args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(msgs)
+}
+
+func cmdWatch(args []string) error {
+	fs := flag.NewFlagSet("watch", flag.ExitOnError)
+	once := fs.Bool("once", false, "exit after receiving the first batch of messages")
+	agy := fs.Bool("agy", false, "Antigravity mode: exit after first message, track watch state, and print re-arm instructions")
+	pid := fs.Int("pid", 0, "MCP server PID (defaults to matching current session/cwd)")
+	timeout := fs.Duration("timeout", 0, "optional max wait duration (0 waits indefinitely)")
+	asJSON := fs.Bool("json", false, "output messages as JSON")
+	_ = fs.Parse(args)
+
+	store, err := inbox.Open("")
+	if err != nil {
+		return err
+	}
+
+	targetPID := *pid
+	if targetPID == 0 {
+		harness := ""
+		if *agy {
+			harness = "agy"
+		}
+		cwd, _ := os.Getwd()
+		resolved, err := store.ResolveMCPPID(harness, "", cwd, os.Getpid())
+		if err != nil {
+			return err
+		}
+		targetPID = resolved
+	}
+
+	if *agy {
+		release, err := store.AcquireWatch(targetPID, os.Getpid())
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	exitAfterFirst := *once || *agy
+	for {
+		msgs, err := store.Wait(ctx, targetPID, *timeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if len(msgs) == 0 {
+			return nil
+		}
+
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(msgs); err != nil {
+				return err
+			}
+		} else {
+			fmt.Println(inbox.FormatMessages(msgs))
+			if *agy {
+				fmt.Println("\n[comms] Watcher exited after receiving this message. Re-arm it by running `comms watch --once --agy` in the background (WaitMsBeforeAsync: 500, IsDaemon: false) so future peer messages wake this session.")
+			}
+		}
+
+		if exitAfterFirst {
+			return nil
+		}
+	}
 }
 
 func cmdInstall(args []string) error {

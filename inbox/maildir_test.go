@@ -128,3 +128,54 @@ func TestPruneReapsDeadPIDsAndTrimsCur(t *testing.T) {
 		t.Fatalf("expected 3 cur messages pruned, got %+v", stats)
 	}
 }
+
+func TestWatchStateAcquireReleaseAndHarnessSessionID(t *testing.T) {
+	t.Parallel()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	if err := store.RegisterLocalSession(LocalSession{
+		MCPPID:    pid,
+		Harness:   "codex",
+		CWD:       "/workspace/demo",
+		StartedAt: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetHarnessSessionID(pid, "codex-thread-99"); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := store.GetLocalSession(pid)
+	if err != nil || ls.HarnessSessionID != "codex-thread-99" {
+		t.Fatalf("GetLocalSession = (%+v, %v), want HarnessSessionID=codex-thread-99", ls, err)
+	}
+
+	if armed, active := store.WatchState(pid); armed || active {
+		t.Fatalf("initial WatchState = (%v, %v), want (false, false)", armed, active)
+	}
+
+	release, err := store.AcquireWatch(pid, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if armed, active := store.WatchState(pid); !armed || !active {
+		t.Fatalf("acquired WatchState = (%v, %v), want (true, true)", armed, active)
+	}
+
+	release()
+	if armed, active := store.WatchState(pid); !armed || active {
+		t.Fatalf("released WatchState = (%v, %v), want (true, false)", armed, active)
+	}
+
+	// Wait with timeout=0 blocks until message arrives.
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		_ = store.Deliver(pid, Message{From: "uds:/tmp/z.sock", Body: "indefinite wait wakeup"})
+	}()
+	msgs, err := store.Wait(context.Background(), pid, 0)
+	if err != nil || len(msgs) != 1 || msgs[0].Body != "indefinite wait wakeup" {
+		t.Fatalf("Wait(0) = (%+v, %v), want 1 message", msgs, err)
+	}
+}

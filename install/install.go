@@ -56,6 +56,7 @@ func installAgy(opts Options) ([]string, error) {
 		filepath.Join(pluginRoot, "plugin.json"):                 mustJSON(map[string]any{"name": "comms", "version": "0.1.0"}),
 		filepath.Join(pluginRoot, "mcp_config.json"):             agyMCPConfig(opts.BinPath),
 		filepath.Join(pluginRoot, "hooks.json"):                  agyHooksConfig(opts.BinPath),
+		filepath.Join(pluginRoot, "rules", "AGENTS.md"):          skills.AgyRulesMD,
 		filepath.Join(pluginRoot, "skills", "comms", "SKILL.md"): skills.CommsSkillMD,
 	}
 

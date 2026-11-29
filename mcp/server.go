@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,14 +24,15 @@ const (
 
 // Options configures a stdio MCP server instance.
 type Options struct {
-	Harness     string // "agy" or "codex"
-	CWD         string
-	Name        string
-	SessionsDir string // defaults to ~/.claude/sessions
-	SocksDir    string // defaults to /tmp/cc-socks
-	CommsRoot   string // defaults to ~/.comms
-	In          io.Reader
-	Out         io.Writer
+	Harness      string // "agy" or "codex"
+	CWD          string
+	Name         string
+	SessionsDir  string // defaults to ~/.claude/sessions
+	SocksDir     string // defaults to /tmp/cc-socks
+	CommsRoot    string // defaults to ~/.comms
+	In           io.Reader
+	Out          io.Writer
+	CodexQueueFn func(ctx context.Context, threadID, message string) error
 }
 
 // Server runs both the stdio JSON-RPC 2.0 MCP server and the session's UDS inbox listener.
@@ -42,6 +44,10 @@ type Server struct {
 
 	mu  sync.Mutex
 	rec protocol.SessionRecord
+
+	nudgeMu       sync.Mutex
+	nudgeInFlight bool
+	lastNudge     time.Time
 }
 
 // NewServer initializes the session's UDS socket, Claude registry files, and local maildir.
@@ -71,6 +77,9 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	if opts.Out == nil {
 		opts.Out = os.Stdout
+	}
+	if opts.CodexQueueFn == nil && strings.EqualFold(opts.Harness, "codex") {
+		opts.CodexQueueFn = defaultCodexQueue
 	}
 
 	store, err := inbox.Open(opts.CommsRoot)
@@ -220,7 +229,8 @@ func (s *Server) handleInboundUser(frame protocol.UserFrame) {
 	if from == "" {
 		from = meta.From
 	}
-	_ = s.store.Deliver(s.Session().PID, inbox.Message{
+	pid := s.Session().PID
+	_ = s.store.Deliver(pid, inbox.Message{
 		MsgID:       frame.MsgID,
 		From:        from,
 		FromName:    meta.FromName,
@@ -230,6 +240,51 @@ func (s *Server) handleInboundUser(frame protocol.UserFrame) {
 		Priority:    frame.Priority,
 		Kind:        "message",
 	})
+	s.maybeNudgeIdleCodex(pid)
+}
+
+func (s *Server) maybeNudgeIdleCodex(pid int) {
+	if !strings.EqualFold(s.opts.Harness, "codex") || s.opts.CodexQueueFn == nil {
+		return
+	}
+	if os.Getenv("COMMS_DISABLE_CODEX_QUEUE") == "1" {
+		return
+	}
+	rec, err := protocol.ReadSession(s.sessionsDir, pid)
+	if err != nil || rec.Status != "idle" {
+		return
+	}
+	ls, err := s.store.GetLocalSession(pid)
+	if err != nil || strings.TrimSpace(ls.HarnessSessionID) == "" {
+		return
+	}
+
+	s.nudgeMu.Lock()
+	if s.nudgeInFlight || time.Since(s.lastNudge) < 2*time.Second {
+		s.nudgeMu.Unlock()
+		return
+	}
+	s.nudgeInFlight = true
+	s.lastNudge = time.Now()
+	s.nudgeMu.Unlock()
+
+	threadID := ls.HarnessSessionID
+	queueFn := s.opts.CodexQueueFn
+	go func() {
+		defer func() {
+			s.nudgeMu.Lock()
+			s.nudgeInFlight = false
+			s.nudgeMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = queueFn(ctx, threadID, "Check your comms inbox for a new peer message.")
+	}()
+}
+
+func defaultCodexQueue(ctx context.Context, threadID, message string) error {
+	cmd := exec.CommandContext(ctx, "codex", "queue", "--thread", threadID, "--message", message, "--resume")
+	return cmd.Run()
 }
 
 func (s *Server) handleInboundControl(frame protocol.ControlFrame) {

@@ -43,35 +43,36 @@ Claude Code already includes local socket discovery and cross-session messaging 
 | Tool | Discovery and messaging | Automatic inbox delivery | Task description |
 | :--- | :--- | :--- | :--- |
 | Claude Code | Built-in `ListAgents` and `SendMessage` (no plugin or MCP server needed) | Built-in UDS inbox | Optional `UserPromptSubmit` hook populates `detail` |
-| Antigravity (`agy`) | `comms` plugin MCP server (`list_agents`, `send_message`, `check_inbox`, `wait_for_message`, `set_agent_name`, `set_status`) | `SessionStart`, `PreInvocation`, and `Stop` hooks | Auto-captured from `lastUserInput` or set with `set_status` |
-| Codex CLI (`codex`) | `[mcp_servers.comms]` with the same six MCP tools | `SessionStart`, `UserPromptSubmit`, and `Stop` hooks | Auto-captured from `prompt` or set with `set_status` |
+| Antigravity (`agy`) | `comms` plugin MCP server (`list_agents`, `send_message`, `check_inbox`, `wait_for_message`, `set_agent_name`, `set_status`) | `SessionStart`, `PreInvocation`, and `Stop` hooks + `comms watch --once --agy` background push watcher | Auto-captured from `lastUserInput` or set with `set_status` |
+| Codex CLI (`codex`) | `[mcp_servers.comms]` with the same six MCP tools | `SessionStart`, `UserPromptSubmit`, and `Stop` hooks + `codex queue` idle nudge | Auto-captured from `prompt` or set with `set_status` |
 
 ## Install
 
 Requirements: Go 1.24 or newer on macOS or Linux.
 
-1. Build the binary and copy it onto your `PATH`:
+Run the install script from the repository root to build `comms`, install it into `~/.local/bin/comms` (overridable via `COMMS_BIN_DIR`), and wire Antigravity, Codex CLI, and Claude Code:
+
+```sh
+./scripts/install.sh
+```
+
+Or run the steps manually:
 
 ```sh
 go build -o ./comms ./cmd/comms
 mkdir -p "$HOME/.local/bin"
 rm -f "$HOME/.local/bin/comms"
 cp ./comms "$HOME/.local/bin/comms"
+comms install
 ```
 
 Remove the old binary before copying on Apple Silicon macOS so the kernel does not kill the overwritten Mach-O inode.
 
-2. Run the installer to wire Antigravity, Codex CLI, and Claude Code:
-
-```sh
-comms install
-```
-
-Run `comms install --dry-run` first if you want to see every file path before writing. The installer follows symlinks when editing `~/.codex/hooks.json`, `~/.codex/config.toml`, and `~/.claude/settings.json` so dotfile symlinks stay intact.
+Run `comms install --dry-run` (or `./scripts/install.sh --dry-run`) first if you want to see every file path before writing. The installer follows symlinks when editing `~/.codex/hooks.json`, `~/.codex/config.toml`, and `~/.claude/settings.json` so dotfile symlinks stay intact.
 
 `comms install` writes:
 
-- `~/.gemini/config/plugins/comms/` (`plugin.json`, `mcp_config.json`, `hooks.json`, and `skills/comms/SKILL.md`)
+- `~/.gemini/config/plugins/comms/` (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, and `skills/comms/SKILL.md`)
 - `~/.codex/skills/comms/SKILL.md`
 - `SessionStart`, `UserPromptSubmit`, and `Stop` entries in `~/.codex/hooks.json`
 - `[mcp_servers.comms]` in `~/.codex/config.toml`
