@@ -486,3 +486,53 @@ func TestCodexQueueErrorClearsDebounce(t *testing.T) {
 		t.Fatalf("second nudge was suppressed after transient failure (calls=%d)", calls.Load())
 	}
 }
+
+func TestCodexPreFirstTurnRexFallback(t *testing.T) {
+	t.Setenv("REX_BLOCK", "block:pre-turn-test")
+	base, err := os.MkdirTemp("/tmp", "comms-codex-rex-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	rexCh := make(chan string, 1)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = outR.Close()
+	})
+
+	srv, err := NewServer(Options{
+		Harness:     "codex",
+		CWD:         "/tmp/project",
+		Name:        "codex-fresh",
+		SessionsDir: filepath.Join(base, "sessions"),
+		SocksDir:    filepath.Join(base, "socks"),
+		CommsRoot:   filepath.Join(base, "comms"),
+		In:          inR,
+		Out:         outW,
+		RexNudgeFn: func(_ context.Context, blockID, message string) error {
+			rexCh <- blockID + "|" + message
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Cleanup)
+
+	// Fresh Codex TUI: status="idle", HarnessSessionID="" -> falls back to RexNudgeFn.
+	srv.handleInboundUser(protocol.UserFrame{
+		From:    "uds:/tmp/cc-socks/1.sock",
+		Message: protocol.MessageContent{Content: "wake up fresh codex"},
+	})
+	select {
+	case got := <-rexCh:
+		if !strings.HasPrefix(got, "block:pre-turn-test|") || strings.Contains(got, "wake up fresh codex") {
+			t.Fatalf("unexpected rex nudge: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pre-first-turn Rex nudge")
+	}
+}

@@ -67,19 +67,23 @@ func runClaude(event string, raw []byte, out io.Writer, cfg Config) error {
 
 	switch normalizeEvent(event) {
 	case "user-prompt-submit":
-		if summary := summarizePrompt(p.Prompt); summary != "" && rec.DetailSource != "explicit" {
-			rec.Detail = summary
-			rec.DetailSource = "prompt"
-			rec.Tempo = "active"
-			rec.UpdatedAt = time.Now().UnixMilli()
-			_ = protocol.WriteSession(cfg.SessionsDir, rec)
+		if summary := summarizePrompt(p.Prompt); summary != "" {
+			_, _ = protocol.UpdateSession(cfg.SessionsDir, rec.PID, func(r *protocol.SessionRecord) {
+				if r.DetailSource != "explicit" {
+					r.Detail = summary
+					r.DetailSource = "prompt"
+					r.Tempo = "active"
+					r.UpdatedAt = time.Now().UnixMilli()
+				}
+			})
 		}
 	case "stop":
-		if rec.Tempo != "blocked" && rec.Tempo != "idle" {
-			rec.Tempo = "idle"
-			rec.UpdatedAt = time.Now().UnixMilli()
-			_ = protocol.WriteSession(cfg.SessionsDir, rec)
-		}
+		_, _ = protocol.UpdateSession(cfg.SessionsDir, rec.PID, func(r *protocol.SessionRecord) {
+			if r.Tempo != "blocked" && r.Tempo != "idle" {
+				r.Tempo = "idle"
+				r.UpdatedAt = time.Now().UnixMilli()
+			}
+		})
 	}
 	return writeJSON(out, map[string]any{})
 }
@@ -246,57 +250,55 @@ func syncWorkspaceCWD(sessionsDir string, store *inbox.Store, mcpPID int, harnes
 	if cwd == "" {
 		return
 	}
-	rec, err := protocol.ReadSession(sessionsDir, mcpPID)
-	if err != nil || rec.CWD == cwd {
+	var newName string
+	var updated bool
+	_, err := protocol.UpdateSession(sessionsDir, mcpPID, func(rec *protocol.SessionRecord) {
+		if rec.CWD == cwd {
+			return
+		}
+		rec.CWD = cwd
+		if rec.NameSource == "derived" {
+			rec.Name = protocol.DeriveName(cwd, harness)
+			rec.NameSince = time.Now().UnixMilli()
+		}
+		rec.UpdatedAt = time.Now().UnixMilli()
+		newName = rec.Name
+		updated = true
+	})
+	if err != nil || !updated {
 		return
 	}
-	rec.CWD = cwd
-	if rec.NameSource == "derived" {
-		rec.Name = protocol.DeriveName(cwd, harness)
-		rec.NameSince = time.Now().UnixMilli()
-	}
-	rec.UpdatedAt = time.Now().UnixMilli()
-	_ = protocol.WriteSession(sessionsDir, rec)
 
 	// Keep local session metadata in sync too.
-	if live, err := store.ListLocalSessions(); err == nil {
-		for _, ls := range live {
-			if ls.MCPPID == mcpPID {
-				ls.CWD = cwd
-				ls.Name = rec.Name
-				_ = store.RegisterLocalSession(ls)
-				break
-			}
-		}
-	}
+	_ = store.UpdateLocalSession(mcpPID, func(ls *inbox.LocalSession) {
+		ls.CWD = cwd
+		ls.Name = newName
+	})
 }
 
 func updateSessionActivity(sessionsDir string, mcpPID int, status, tempo, prompt string) {
-	rec, err := protocol.ReadSession(sessionsDir, mcpPID)
-	if err != nil {
-		return
-	}
-	changed := false
+	summary := summarizePrompt(prompt)
 	now := time.Now().UnixMilli()
-	if rec.Status != status {
-		rec.Status = status
-		rec.StatusUpdatedAt = now
-		changed = true
-	}
-	if tempo != "" && rec.Tempo != "blocked" && rec.Tempo != tempo {
-		rec.Tempo = tempo
-		changed = true
-	}
-	if summary := summarizePrompt(prompt); summary != "" && rec.DetailSource != "explicit" && rec.Detail != summary {
-		rec.Detail = summary
-		rec.DetailSource = "prompt"
-		changed = true
-	}
-	if !changed {
-		return
-	}
-	rec.UpdatedAt = now
-	_ = protocol.WriteSession(sessionsDir, rec)
+	_, _ = protocol.UpdateSession(sessionsDir, mcpPID, func(rec *protocol.SessionRecord) {
+		changed := false
+		if rec.Status != status {
+			rec.Status = status
+			rec.StatusUpdatedAt = now
+			changed = true
+		}
+		if tempo != "" && rec.Tempo != "blocked" && rec.Tempo != tempo {
+			rec.Tempo = tempo
+			changed = true
+		}
+		if summary != "" && rec.DetailSource != "explicit" && rec.Detail != summary {
+			rec.Detail = summary
+			rec.DetailSource = "prompt"
+			changed = true
+		}
+		if changed {
+			rec.UpdatedAt = now
+		}
+	})
 }
 
 func summarizePrompt(prompt string) string {

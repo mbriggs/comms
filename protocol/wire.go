@@ -84,13 +84,21 @@ func WrapCrossSessionMessage(fromAddr, fromSession, fromName, fromMode, body str
 	if len(attrs) > 0 {
 		attrStr = " " + strings.Join(attrs, " ")
 	}
-	return fmt.Sprintf("<%s%s>\n%s\n</%s>", CrossSessionTag, attrStr, body, CrossSessionTag)
+	safeBody := escapeClosingTag(body)
+	return fmt.Sprintf("<%s%s>\n%s\n</%s>", CrossSessionTag, attrStr, safeBody, CrossSessionTag)
 }
 
 var (
 	crossSessionRe = regexp.MustCompile(`(?s)^<cross-session-message([^>]*)>\n(.*)\n</cross-session-message>$`)
+	closingTagRe   = regexp.MustCompile(`(?i)</\s*cross-session-message`)
 	attrRe         = regexp.MustCompile(`([a-zA-Z0-9_-]+)="([^"]*)"`)
 )
+
+func escapeClosingTag(body string) string {
+	return closingTagRe.ReplaceAllStringFunc(body, func(match string) string {
+		return "&lt;" + match[1:]
+	})
+}
 
 // UnwrapCrossSessionMessage extracts metadata and plain body from a <cross-session-message> envelope.
 // If the input is not wrapped, it returns Wrapped=false and Body=raw.

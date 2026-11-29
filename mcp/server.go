@@ -33,6 +33,7 @@ type Options struct {
 	In           io.Reader
 	Out          io.Writer
 	CodexQueueFn func(ctx context.Context, threadID, message string) error
+	RexNudgeFn   func(ctx context.Context, blockID, message string) error
 }
 
 // Server runs both the stdio JSON-RPC 2.0 MCP server and the session's UDS inbox listener.
@@ -80,6 +81,9 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	if opts.CodexQueueFn == nil && strings.EqualFold(opts.Harness, "codex") {
 		opts.CodexQueueFn = defaultCodexQueue
+	}
+	if opts.RexNudgeFn == nil && strings.EqualFold(opts.Harness, "codex") {
+		opts.RexNudgeFn = defaultRexNudge
 	}
 
 	store, err := inbox.Open(opts.CommsRoot)
@@ -171,14 +175,16 @@ func NewServer(opts Options) (*Server, error) {
 		return nil, err
 	}
 	if err := store.RegisterLocalSession(inbox.LocalSession{
-		MCPPID:     pid,
-		ParentPIDs: inbox.AncestorPIDs(pid, 6),
-		Harness:    opts.Harness,
-		CWD:        opts.CWD,
-		Name:       name,
-		SessionID:  sessionID,
-		SocketPath: sockPath,
-		StartedAt:  now,
+		MCPPID:       pid,
+		ProcStart:    procStart,
+		ParentPIDs:   inbox.AncestorPIDs(pid, 6),
+		Harness:      opts.Harness,
+		TerminalPane: inbox.CurrentTerminalPane(),
+		CWD:          opts.CWD,
+		Name:         name,
+		SessionID:    sessionID,
+		SocketPath:   sockPath,
+		StartedAt:    now,
 	}); err != nil {
 		_ = uds.Close()
 		protocol.RemoveSessionFiles(opts.SessionsDir, pid, sockPath)
@@ -244,7 +250,7 @@ func (s *Server) handleInboundUser(frame protocol.UserFrame) {
 }
 
 func (s *Server) maybeNudgeIdleCodex(pid int) {
-	if !strings.EqualFold(s.opts.Harness, "codex") || s.opts.CodexQueueFn == nil {
+	if !strings.EqualFold(s.opts.Harness, "codex") {
 		return
 	}
 	if os.Getenv("COMMS_DISABLE_CODEX_QUEUE") == "1" {
@@ -255,7 +261,19 @@ func (s *Server) maybeNudgeIdleCodex(pid int) {
 		return
 	}
 	ls, err := s.store.GetLocalSession(pid)
-	if err != nil || strings.TrimSpace(ls.HarnessSessionID) == "" {
+	if err != nil {
+		return
+	}
+
+	threadID := strings.TrimSpace(ls.HarnessSessionID)
+	rexBlock := ""
+	if threadID == "" && strings.HasPrefix(ls.TerminalPane, "block:") {
+		rexBlock = ls.TerminalPane
+	}
+	if threadID != "" && s.opts.CodexQueueFn == nil {
+		return
+	}
+	if threadID == "" && (rexBlock == "" || s.opts.RexNudgeFn == nil) {
 		return
 	}
 
@@ -268,12 +286,18 @@ func (s *Server) maybeNudgeIdleCodex(pid int) {
 	s.lastNudge = time.Now()
 	s.nudgeMu.Unlock()
 
-	threadID := ls.HarnessSessionID
+	const nudgeText = "Check your comms inbox for a new peer message."
 	queueFn := s.opts.CodexQueueFn
+	rexFn := s.opts.RexNudgeFn
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		err := queueFn(ctx, threadID, "Check your comms inbox for a new peer message.")
+		var err error
+		if threadID != "" {
+			err = queueFn(ctx, threadID, nudgeText)
+		} else {
+			err = rexFn(ctx, rexBlock, nudgeText)
+		}
 		s.nudgeMu.Lock()
 		s.nudgeInFlight = false
 		if err != nil {
@@ -287,6 +311,13 @@ func (s *Server) maybeNudgeIdleCodex(pid int) {
 func defaultCodexQueue(ctx context.Context, threadID, message string) error {
 	cmd := exec.CommandContext(ctx, "codex", "queue", "--thread", threadID, "--message", message, "--resume")
 	return cmd.Run()
+}
+
+func defaultRexNudge(ctx context.Context, blockID, message string) error {
+	if err := exec.CommandContext(ctx, "rex", "send", "-b", blockID, message).Run(); err != nil {
+		return err
+	}
+	return exec.CommandContext(ctx, "rex", "send-key", "-b", blockID, "enter").Run()
 }
 
 func (s *Server) handleInboundControl(frame protocol.ControlFrame) {
@@ -581,24 +612,19 @@ func (s *Server) toolSetAgentName(rawArgs json.RawMessage) (string, bool) {
 	now := time.Now().UnixMilli()
 
 	s.mu.Lock()
-	// Refresh hook-managed fields from disk so renaming never clobbers Status/CWD/Detail.
-	if onDisk, err := protocol.ReadSession(s.sessionsDir, s.rec.PID); err == nil {
-		s.rec.CWD = onDisk.CWD
-		s.rec.Status = onDisk.Status
-		s.rec.StatusUpdatedAt = onDisk.StatusUpdatedAt
-		s.rec.Tempo = onDisk.Tempo
-		s.rec.Detail = onDisk.Detail
-		s.rec.DetailSource = onDisk.DetailSource
-		s.rec.Needs = onDisk.Needs
+	pid := s.rec.PID
+	rec, err := protocol.UpdateSession(s.sessionsDir, pid, func(r *protocol.SessionRecord) {
+		r.Name = newName
+		r.NameSource = "user"
+		r.NameSince = now
+		r.UpdatedAt = now
+	})
+	if err == nil {
+		s.rec = rec
 	}
-	s.rec.Name = newName
-	s.rec.NameSource = "user"
-	s.rec.NameSince = now
-	s.rec.UpdatedAt = now
-	rec := s.rec
 	s.mu.Unlock()
 
-	if err := protocol.WriteSession(s.sessionsDir, rec); err != nil {
+	if err != nil {
 		return fmt.Sprintf("failed to update session name: %v", err), true
 	}
 	return fmt.Sprintf("Renamed this session to %q (%s).", newName, rec.PeerAddress()), false
@@ -619,24 +645,24 @@ func (s *Server) toolSetStatus(rawArgs json.RawMessage) (string, bool) {
 
 	now := time.Now().UnixMilli()
 	s.mu.Lock()
-	// Refresh from disk first so hook-synced CWD/status aren't clobbered.
-	if onDisk, err := protocol.ReadSession(s.sessionsDir, s.rec.PID); err == nil {
-		s.rec.CWD = onDisk.CWD
-		s.rec.Status = onDisk.Status
+	pid := s.rec.PID
+	rec, err := protocol.UpdateSession(s.sessionsDir, pid, func(r *protocol.SessionRecord) {
+		if args.Detail != "" {
+			r.Detail = strings.TrimSpace(args.Detail)
+			r.DetailSource = "explicit"
+		}
+		if args.Tempo != "" {
+			r.Tempo = args.Tempo
+		}
+		r.Needs = strings.TrimSpace(args.Needs)
+		r.UpdatedAt = now
+	})
+	if err == nil {
+		s.rec = rec
 	}
-	if args.Detail != "" {
-		s.rec.Detail = strings.TrimSpace(args.Detail)
-		s.rec.DetailSource = "explicit"
-	}
-	if args.Tempo != "" {
-		s.rec.Tempo = args.Tempo
-	}
-	s.rec.Needs = strings.TrimSpace(args.Needs)
-	s.rec.UpdatedAt = now
-	rec := s.rec
 	s.mu.Unlock()
 
-	if err := protocol.WriteSession(s.sessionsDir, rec); err != nil {
+	if err != nil {
 		return fmt.Sprintf("failed to update status: %v", err), true
 	}
 	return fmt.Sprintf("Updated status for %s: detail=%q tempo=%q needs=%q", rec.Name, rec.Detail, rec.Tempo, rec.Needs), false

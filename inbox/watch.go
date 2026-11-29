@@ -28,8 +28,9 @@ func (s *Store) AcquireWatch(mcpPID, watcherPID int) (func(), error) {
 		return nil, fmt.Errorf("write watch armed marker: %w", err)
 	}
 	pidPath := s.watchPIDPath(mcpPID)
-	pidStr := strconv.Itoa(watcherPID) + "\n"
-	if err := atomicWriteFile(pidPath, []byte(pidStr), 0o600); err != nil {
+	procStart := protocol.ProcessStart(watcherPID)
+	payload := fmt.Sprintf("%d\n%s\n", watcherPID, procStart)
+	if err := atomicWriteFile(pidPath, []byte(payload), 0o600); err != nil {
 		return nil, fmt.Errorf("write watch pid: %w", err)
 	}
 	release := func() {
@@ -37,7 +38,8 @@ func (s *Store) AcquireWatch(mcpPID, watcherPID int) (func(), error) {
 		if err != nil {
 			return
 		}
-		if strings.TrimSpace(string(data)) == strconv.Itoa(watcherPID) {
+		firstLine, _, _ := strings.Cut(string(data), "\n")
+		if strings.TrimSpace(firstLine) == strconv.Itoa(watcherPID) {
 			_ = os.Remove(pidPath)
 		}
 	}
@@ -54,8 +56,10 @@ func (s *Store) WatchState(mcpPID int) (armed bool, active bool) {
 	if err != nil {
 		return armed, false
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 || !protocol.ProcessAlive(pid) {
+	firstLine, rest, _ := strings.Cut(string(data), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(firstLine))
+	procStart := strings.TrimSpace(rest)
+	if err != nil || pid <= 0 || !protocol.ProcessMatches(pid, procStart) {
 		_ = os.Remove(pidPath)
 		return armed, false
 	}

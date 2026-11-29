@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mbriggs/comms/protocol"
@@ -44,14 +45,28 @@ type Message struct {
 // LocalSession records a comms-managed MCP server process so ephemeral hooks can find its inbox.
 type LocalSession struct {
 	MCPPID           int    `json:"mcp_pid"`
+	ProcStart        string `json:"proc_start,omitempty"`
 	ParentPIDs       []int  `json:"parent_pids"`
 	Harness          string `json:"harness"`
 	HarnessSessionID string `json:"harness_session_id,omitempty"`
+	TerminalPane     string `json:"terminal_pane,omitempty"`
 	CWD              string `json:"cwd"`
 	Name             string `json:"name"`
 	SessionID        string `json:"session_id"`
 	SocketPath       string `json:"socket_path"`
 	StartedAt        int64  `json:"started_at"`
+}
+
+// CurrentTerminalPane returns the current multiplexer pane identifier from the environment
+// (REX_BLOCK or TMUX_PANE), or "" if not running inside a supported multiplexer.
+func CurrentTerminalPane() string {
+	if block := strings.TrimSpace(os.Getenv("REX_BLOCK")); block != "" {
+		return block
+	}
+	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
+		return "tmux:" + pane
+	}
+	return ""
 }
 
 // Store manages local maildir inboxes and hook-to-MCP session bindings under Root.
@@ -231,15 +246,26 @@ func (s *Store) Prune(opts PruneOptions) (PruneStats, error) {
 
 	var stats PruneStats
 
-	// 1. Reap dead-PID local session files.
+	// 1. Reap dead-PID local session files and lock files.
 	if entries, err := os.ReadDir(s.sessionsDir()); err == nil {
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			if e.IsDir() {
 				continue
 			}
-			pid, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
+			name := e.Name()
+			if strings.HasSuffix(name, ".lock") {
+				pid, err := strconv.Atoi(strings.TrimSuffix(name, ".lock"))
+				if err != nil || !protocol.ProcessAlive(pid) {
+					_ = os.Remove(filepath.Join(s.sessionsDir(), name))
+				}
+				continue
+			}
+			if !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			pid, err := strconv.Atoi(strings.TrimSuffix(name, ".json"))
 			if err != nil || !protocol.ProcessAlive(pid) {
-				if os.Remove(filepath.Join(s.sessionsDir(), e.Name())) == nil {
+				if os.Remove(filepath.Join(s.sessionsDir(), name)) == nil {
 					stats.DeadSessions++
 				}
 			}
@@ -452,25 +478,44 @@ func (s *Store) GetLocalSession(mcpPID int) (LocalSession, error) {
 	return ls, nil
 }
 
+// UpdateLocalSession holds an exclusive flock while reading, mutating, and atomically writing a LocalSession.
+func (s *Store) UpdateLocalSession(mcpPID int, mutate func(*LocalSession)) error {
+	if err := os.MkdirAll(s.sessionsDir(), 0o700); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(s.sessionsDir(), fmt.Sprintf("%d.lock", mcpPID))
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open local session lock: %w", err)
+	}
+	defer func() { _ = lockFile.Close() }()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock local session: %w", err)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	ls, err := s.GetLocalSession(mcpPID)
+	if err != nil {
+		return err
+	}
+	mutate(&ls)
+	return s.RegisterLocalSession(ls)
+}
+
 // SetHarnessSessionID records the parent harness's conversation/thread ID on mcpPID's local session.
 func (s *Store) SetHarnessSessionID(mcpPID int, harnessSessionID string) error {
 	if harnessSessionID == "" {
 		return nil
 	}
-	ls, err := s.GetLocalSession(mcpPID)
-	if err != nil {
-		return err
-	}
-	if ls.HarnessSessionID == harnessSessionID {
-		return nil
-	}
-	ls.HarnessSessionID = harnessSessionID
-	return s.RegisterLocalSession(ls)
+	return s.UpdateLocalSession(mcpPID, func(ls *LocalSession) {
+		ls.HarnessSessionID = harnessSessionID
+	})
 }
 
-// UnregisterLocalSession removes the local session record, inbox, and watch state.
+// UnregisterLocalSession removes the local session record, lock, inbox, and watch state.
 func (s *Store) UnregisterLocalSession(mcpPID int) {
 	_ = os.Remove(filepath.Join(s.sessionsDir(), fmt.Sprintf("%d.json", mcpPID)))
+	_ = os.Remove(filepath.Join(s.sessionsDir(), fmt.Sprintf("%d.lock", mcpPID)))
 	_ = os.RemoveAll(s.inboxDir(mcpPID))
 	s.removeWatchFiles(mcpPID)
 }
@@ -497,7 +542,7 @@ func (s *Store) ListLocalSessions() ([]LocalSession, error) {
 		if err := json.Unmarshal(data, &ls); err != nil {
 			continue
 		}
-		if !protocol.ProcessAlive(ls.MCPPID) {
+		if !protocol.ProcessMatches(ls.MCPPID, ls.ProcStart) {
 			_ = os.Remove(filepath.Join(s.sessionsDir(), e.Name()))
 			continue
 		}
@@ -604,7 +649,26 @@ func (s *Store) ResolveMCPPID(harness, convID, cwd string, callerPID int) (int, 
 		}
 	}
 
-	// 3. Fallback: match by (harness, cwd), newest first.
+	// 3. Unique terminal pane match (REX_BLOCK or TMUX_PANE).
+	// Only used when exactly one live session for this harness owns the pane,
+	// so nested child test runs inside the same pane don't misroute.
+	if pane := CurrentTerminalPane(); pane != "" {
+		var paneMatches []LocalSession
+		for _, ls := range live {
+			if harness != "" && ls.Harness != harness {
+				continue
+			}
+			if ls.TerminalPane == pane {
+				paneMatches = append(paneMatches, ls)
+			}
+		}
+		if len(paneMatches) == 1 {
+			_ = s.BindConversation(convID, paneMatches[0].MCPPID)
+			return paneMatches[0].MCPPID, nil
+		}
+	}
+
+	// 4. Fallback: match by (harness, cwd), newest first.
 	cleanCWD := filepath.Clean(cwd)
 	for _, ls := range live {
 		if harness != "" && ls.Harness != harness {

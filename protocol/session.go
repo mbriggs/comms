@@ -166,6 +166,50 @@ func ProcessAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+// ProcessMatches verifies that pid is alive and, if expectedStart is non-empty,
+// matches the process's UTC start time to guard against OS PID reuse.
+func ProcessMatches(pid int, expectedStart string) bool {
+	if !ProcessAlive(pid) {
+		return false
+	}
+	if expectedStart == "" {
+		return true
+	}
+	actual := ProcessStart(pid)
+	if actual == "" {
+		return true
+	}
+	return actual == expectedStart
+}
+
+// UpdateSession holds an exclusive flock on <sessionsDir>/<pid>.lock while
+// reading, mutating, and atomically writing <sessionsDir>/<pid>.json.
+func UpdateSession(sessionsDir string, pid int, mutate func(*SessionRecord)) (SessionRecord, error) {
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		return SessionRecord{}, fmt.Errorf("create sessions dir: %w", err)
+	}
+	lockPath := filepath.Join(sessionsDir, fmt.Sprintf("%d.lock", pid))
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("open session lock: %w", err)
+	}
+	defer func() { _ = lockFile.Close() }()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return SessionRecord{}, fmt.Errorf("lock session: %w", err)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	rec, err := ReadSession(sessionsDir, pid)
+	if err != nil {
+		return SessionRecord{}, err
+	}
+	mutate(&rec)
+	if err := WriteSession(sessionsDir, rec); err != nil {
+		return SessionRecord{}, err
+	}
+	return rec, nil
+}
+
 // WriteSession atomically writes ~/.claude/sessions/<pid>.json.
 func WriteSession(sessionsDir string, rec SessionRecord) error {
 	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
@@ -192,9 +236,10 @@ func WriteKey(sessionsDir string, pid int, socketPath string, key KeyRecord) err
 	return atomicWriteFile(target, data, 0o600)
 }
 
-// RemoveSessionFiles cleans up <pid>.json and <pid>.<sha256>.key on exit.
+// RemoveSessionFiles cleans up <pid>.json, <pid>.lock, and <pid>.<sha256>.key on exit.
 func RemoveSessionFiles(sessionsDir string, pid int, socketPath string) {
 	_ = os.Remove(filepath.Join(sessionsDir, fmt.Sprintf("%d.json", pid)))
+	_ = os.Remove(filepath.Join(sessionsDir, fmt.Sprintf("%d.lock", pid)))
 	if socketPath != "" {
 		_ = os.Remove(filepath.Join(sessionsDir, KeyFileName(pid, socketPath)))
 	}
@@ -257,6 +302,9 @@ func ListLiveSessions(sessionsDir string) ([]SessionRecord, error) {
 		}
 		rec, err := ReadSession(sessionsDir, pid)
 		if err != nil || rec.MessagingSocketPath == "" {
+			continue
+		}
+		if !ProcessMatches(pid, rec.ProcStart) {
 			continue
 		}
 		if _, err := os.Stat(rec.MessagingSocketPath); err != nil {

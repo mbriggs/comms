@@ -179,3 +179,35 @@ func TestWatchStateAcquireReleaseAndHarnessSessionID(t *testing.T) {
 		t.Fatalf("Wait(0) = (%+v, %v), want 1 message", msgs, err)
 	}
 }
+
+func TestResolveMCPPIDByTerminalPaneDisambiguatesSameCWD(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Register two sessions in the same CWD with distinct Rex blocks.
+	// Use os.Getpid() and os.Getppid() as two distinct live PIDs.
+	pidA := os.Getpid()
+	pidB := os.Getppid()
+	now := time.Now().UnixMilli()
+	_ = store.RegisterLocalSession(LocalSession{
+		MCPPID:       pidA,
+		Harness:      "agy",
+		TerminalPane: "block:pane-a",
+		CWD:          "/repo/shared",
+		StartedAt:    now - 1000, // older
+	})
+	_ = store.RegisterLocalSession(LocalSession{
+		MCPPID:       pidB,
+		Harness:      "agy",
+		TerminalPane: "block:pane-b",
+		CWD:          "/repo/shared",
+		StartedAt:    now, // newer
+	})
+
+	t.Setenv("REX_BLOCK", "block:pane-a")
+	got, err := store.ResolveMCPPID("agy", "", "/repo/shared", 0)
+	if err != nil || got != pidA {
+		t.Fatalf("ResolveMCPPID by REX_BLOCK = (%d, %v), want older session pidA=%d", got, err, pidA)
+	}
+}
