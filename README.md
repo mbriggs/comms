@@ -4,6 +4,15 @@
 
 Claude Code already speaks a local Unix domain socket protocol (`~/.claude/sessions/<pid>.json` and `/tmp/cc-socks/<pid>.sock`). `comms` implements that wire protocol in Go and adds an MCP server, lifecycle hooks, a skill, and idle push delivery for Antigravity and Codex CLI. To Claude Code, `agy` and `codex` sessions look like native Claude peers.
 
+> [!WARNING]
+> **Antigravity Terms of Service.** Google's Antigravity Additional Terms of Service forbid accessing Antigravity through third-party tools or products not provided by Google, and Google can suspend your Antigravity or Google account for a violation. `comms` doesn't touch Antigravity OAuth tokens or wrap `agy`. It only uses Antigravity's plugin, MCP, hook, and background command interfaces.
+>
+> Realistically, Google is trying to prevent work loops without using `agy` as the primary interface. If you do that, you are at the highest risk.
+>
+> Personally, if I ever do that, I do it with subagents in a single session. To me, the value of `comms` is having multiple sessions coordinate to not step on each other's toes, call out problems, or ask each other questions. I think these are likely very low risk, but still in a gray zone.
+>
+> TL;DR be careful! If you use IPC the wrong way and Google nukes your account, I am not responsible.
+
 ## Ask your agent to evaluate comms
 
 Paste this prompt into Claude Code, Antigravity, or Codex CLI:
