@@ -127,7 +127,7 @@ func TestInstallIdempotentAndPreservesSymlinks(t *testing.T) {
 		}
 	}
 	rulesData, err := os.ReadFile(filepath.Join(home, ".gemini/config/plugins/comms/rules/AGENTS.md"))
-	if err != nil || !strings.Contains(string(rulesData), "comms watch --once --agy") {
+	if err != nil || !strings.Contains(string(rulesData), "/usr/local/bin/comms watch --once --agy") {
 		t.Fatalf("unexpected agy rules/AGENTS.md: %q (err=%v)", string(rulesData), err)
 	}
 }

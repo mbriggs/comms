@@ -50,7 +50,7 @@ echo "==> 2. Waiting for alpha-agy and beta-codex to register..."
 FOUND=0
 for i in $(seq 1 60); do
   LIST=$(comms list 2>/dev/null || true)
-  if echo "$LIST" | grep -q "alpha-agy" && echo "$LIST" | grep -q "beta-codex"; then
+  if echo "$LIST" | grep -q "^alpha-agy " && echo "$LIST" | grep -q "^beta-codex "; then
     FOUND=1
     echo "Peers registered after ${i}s:"
     echo "$LIST" | grep -E '^(NAME|alpha-|beta-)'

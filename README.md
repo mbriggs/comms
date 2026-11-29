@@ -143,7 +143,8 @@ comms/
 └── scripts/
     ├── install.sh          # Build binary, replace ~/.local/bin/comms, and run comms install
     ├── e2e_test.sh         # Live 3-tool E2E test (claude, agy, and codex)
-    └── e2e_matrix_test.sh  # Live multi-project and git-worktree E2E matrix
+    ├── e2e_matrix_test.sh  # Live multi-project and git-worktree E2E matrix
+    └── e2e_push_test.sh    # Live agy idle push wakeup and re-arm E2E test
 ```
 
 ## Run tests
@@ -159,4 +160,5 @@ To run the live subprocess integration tests, sign in to `claude`, `agy`, and `c
 ```sh
 ./scripts/e2e_test.sh
 ./scripts/e2e_matrix_test.sh
+./scripts/e2e_push_test.sh
 ```

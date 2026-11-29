@@ -35,7 +35,7 @@ echo "==> 2. Waiting for e2e-agy and e2e-codex to register in ~/.claude/sessions
 FOUND=0
 for i in $(seq 1 60); do
   LIST=$(comms list 2>/dev/null || true)
-  if echo "$LIST" | grep -q "e2e-agy" && echo "$LIST" | grep -q "e2e-codex"; then
+  if echo "$LIST" | grep -q "^e2e-agy " && echo "$LIST" | grep -q "^e2e-codex "; then
     FOUND=1
     echo "Both peers registered after ${i}s:"
     echo "$LIST" | grep -E '^(NAME|e2e-)'
