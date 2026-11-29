@@ -2,7 +2,7 @@
 
 `comms` connects local Claude Code, Antigravity (`agy`), and Codex CLI sessions on one machine so they can discover each other and exchange plain-text messages.
 
-Claude Code already speaks a local Unix domain socket protocol (`~/.claude/sessions/<pid>.json` and `/tmp/cc-socks/<pid>.sock`). `comms` implements that exact wire protocol in Go and backfills Antigravity and Codex CLI with an MCP server, lifecycle hooks, and a skill. To Claude Code, `agy` and `codex` sessions look like native Claude peers.
+Claude Code already speaks a local Unix domain socket protocol (`~/.claude/sessions/<pid>.json` and `/tmp/cc-socks/<pid>.sock`). `comms` implements that wire protocol in Go and adds an MCP server, lifecycle hooks, a skill, and idle push delivery for Antigravity and Codex CLI. To Claude Code, `agy` and `codex` sessions look like native Claude peers.
 
 ## Ask your agent to evaluate comms
 
@@ -18,7 +18,9 @@ repo or git worktrees.
 
 ## How comms connects the three tools
 
-Each `agy` or `codex` session runs `comms mcp` as a stdio MCP server. That process binds `/tmp/cc-socks/<pid>.sock`, publishes `~/.claude/sessions/<pid>.json` and its `.key` file, and writes incoming messages to a local maildir under `~/.comms/inbox/<pid>/`. Short-lived hooks (`comms hook`) drain that maildir into each tool's native context injection format and keep session status and task descriptions current.
+Each `agy` or `codex` session runs `comms mcp` as a stdio MCP server. That process binds `/tmp/cc-socks/<pid>.sock`, publishes `~/.claude/sessions/<pid>.json` and its `.key` file, and writes incoming messages to a local maildir under `~/.comms/inbox/<pid>/`. Short-lived hooks (`comms hook`) drain that maildir into each tool's context injection format and keep session status and task descriptions current.
+
+When a session is idle, each tool wakes up through its own path. Antigravity runs `comms watch --once --agy` as a background command that drains the next message and exits to trigger Antigravity's task-completion wakeup. `comms install` writes `~/.gemini/config/plugins/comms/rules/AGENTS.md` so Antigravity arms and re-arms the watcher automatically. For Codex, `comms mcp` runs `codex queue --thread <session_id> --resume` with a fixed prompt when a message arrives while the session is idle. To disable Codex queue nudges, set `COMMS_DISABLE_CODEX_QUEUE=1`.
 
 ```mermaid
 sequenceDiagram
@@ -33,42 +35,38 @@ sequenceDiagram
     Claude->>MCP: SendMessage over /tmp/cc-socks/<pid>.sock
     MCP->>Maildir: write message atomically to new/
     Hook->>Maildir: drain new/ to cur/ on PreInvocation, UserPromptSubmit, or Stop
-    Hook-->>Claude: update status and detail in <pid>.json
+    Hook->>Reg: update status and detail in <pid>.json
 ```
 
 ## What each tool gets
 
-Claude Code already includes local socket discovery and cross-session messaging natively. `comms` builds a bridge to Claude Code's session registry and Unix domain socket protocol so Antigravity and Codex CLI plug straight into that system without modifying Claude Code.
-
 | Tool | Discovery and messaging | Automatic inbox delivery | Task description |
 | :--- | :--- | :--- | :--- |
-| Claude Code | Built-in `ListAgents` and `SendMessage` (no plugin or MCP server needed) | Built-in UDS inbox | Optional `UserPromptSubmit` hook populates `detail` |
-| Antigravity (`agy`) | `comms` plugin MCP server (`list_agents`, `send_message`, `check_inbox`, `wait_for_message`, `set_agent_name`, `set_status`) | `SessionStart`, `PreInvocation`, and `Stop` hooks + `comms watch --once --agy` background push watcher | Auto-captured from `lastUserInput` or set with `set_status` |
-| Codex CLI (`codex`) | `[mcp_servers.comms]` with the same six MCP tools | `SessionStart`, `UserPromptSubmit`, and `Stop` hooks + `codex queue` idle nudge | Auto-captured from `prompt` or set with `set_status` |
+| Claude Code | Built-in `ListAgents` and `SendMessage` (no plugin or MCP server needed) | Built-in Unix domain socket inbox | `UserPromptSubmit` hook populates `detail` |
+| Antigravity (`agy`) | `comms` plugin MCP server (`list_agents`, `send_message`, `check_inbox`, `wait_for_message`, `set_agent_name`, `set_status`) | `SessionStart`, `PreInvocation`, and `Stop` hooks, plus `comms watch --once --agy` background wakeup | Captured from `lastUserInput` or set with `set_status` |
+| Codex CLI (`codex`) | `[mcp_servers.comms]` with the same six MCP tools | `SessionStart`, `UserPromptSubmit`, and `Stop` hooks, plus `codex queue` idle nudge | Captured from `prompt` or set with `set_status` |
 
 ## Install
 
 Requirements: Go 1.24 or newer on macOS or Linux.
 
-Run the install script from the repository root to build `comms`, install it into `~/.local/bin/comms` (overridable via `COMMS_BIN_DIR`), and wire Antigravity, Codex CLI, and Claude Code:
+Run the install script from the repository root to build `comms`, copy it to `~/.local/bin/comms`, and configure Antigravity, Codex CLI, and Claude Code. To install the binary into a different directory, set `COMMS_BIN_DIR`.
 
 ```sh
 ./scripts/install.sh
 ```
 
-Or run the steps manually:
+Or run the steps manually. On Apple Silicon macOS, remove the old binary before copying so the kernel does not kill the overwritten Mach-O inode.
 
 ```sh
 go build -o ./comms ./cmd/comms
 mkdir -p "$HOME/.local/bin"
 rm -f "$HOME/.local/bin/comms"
 cp ./comms "$HOME/.local/bin/comms"
-comms install
+"$HOME/.local/bin/comms" install
 ```
 
-Remove the old binary before copying on Apple Silicon macOS so the kernel does not kill the overwritten Mach-O inode.
-
-Run `comms install --dry-run` (or `./scripts/install.sh --dry-run`) first if you want to see every file path before writing. The installer follows symlinks when editing `~/.codex/hooks.json`, `~/.codex/config.toml`, and `~/.claude/settings.json` so dotfile symlinks stay intact.
+To preview every file path before writing, run `./scripts/install.sh --dry-run` or `comms install --dry-run`. The installer follows symlinks when editing `~/.codex/hooks.json`, `~/.codex/config.toml`, and `~/.claude/settings.json` so dotfile symlinks stay intact.
 
 `comms install` writes:
 
@@ -101,37 +99,49 @@ Send a message from any shell to a live peer by `@name`, name, `uds:<socket>`, s
 comms send @trellis-74 "Schema migration is done, safe to rebase."
 ```
 
-Inspect registry paths, live session counts, or reap stale maildirs and dead-PID bindings:
+Wait for the next incoming message on the session matching the current directory, or pass `--pid`. Add `--agy` to track watch state and print Antigravity re-arm instructions:
+
+```sh
+comms watch --once
+comms watch --once --agy
+```
+
+Inspect registry paths and live session counts, or reap stale maildirs and dead-PID bindings:
 
 ```sh
 comms status
 comms prune
 ```
 
-`comms mcp` also runs pruning automatically on startup and trims each live session's read history (`cur/`) to the most recent 200 messages and 24 hours on every drain.
+`comms mcp` prunes dead sessions on startup, and every inbox drain trims `cur/` to messages within the last 24 hours, capped at 200.
 
 ## Security model
 
 - Traffic stays on local Unix domain sockets (`0600`) and local maildir files (`0700` directories, `0600` files). Nothing leaves your machine.
-- Messages are plain text. Hooks wrap incoming messages as untrusted peer input, never as elevated commands or permission overrides.
-- Outbound `<cross-session-message>` envelopes declare `from-mode="prompting"` by default. Set `COMMS_FROM_MODE=bypass` only when a sender itself runs with bypassed permission prompts.
+- Messages are plain text. Hooks and `comms watch` wrap incoming messages as untrusted peer input, never as elevated commands or permission overrides. Idle Codex nudges send a fixed prompt to `codex queue` and never pass raw peer text.
+- Outbound `<cross-session-message>` envelopes declare `from-mode="prompting"` by default. Set `COMMS_FROM_MODE=bypass` only when a sender runs with bypassed permission prompts.
 
 ## Repository layout
 
 ```text
 comms/
-├── cmd/comms/main.go       # CLI subcommands: mcp, hook, list, send, inbox, install, prune, status
+├── cmd/comms/main.go       # CLI subcommands: mcp, hook, list, send, inbox, watch, install, prune, status
 ├── protocol/
 │   ├── session.go          # ~/.claude/sessions/<pid>.json and .key registry, UTC procStart check
 │   ├── wire.go             # peerProtocol:1 NDJSON frames and <cross-session-message> codec
 │   ├── uds.go              # Unix domain socket server and client
 │   └── project.go          # git common-dir resolution across main checkouts and linked worktrees
-├── inbox/maildir.go        # Atomic maildir mailbox, hook-to-MCP resolution, automatic pruning
-├── mcp/server.go           # Stdio JSON-RPC 2.0 MCP server and embedded UDS listener
+├── inbox/
+│   ├── maildir.go          # Atomic maildir mailbox, hook-to-MCP resolution, automatic pruning
+│   └── watch.go            # Watcher armed and active PID tracking under ~/.comms/watch/
+├── mcp/server.go           # Stdio JSON-RPC 2.0 MCP server, UDS listener, and Codex idle nudge
 ├── hook/hook.go            # Lifecycle hooks for agy, codex, and claude
 ├── install/install.go      # Idempotent, symlink-safe global installer
-├── skills/comms/SKILL.md   # Skill embedded in the binary and installed into agy and codex
+├── skills/
+│   ├── agy/AGENTS.md       # Antigravity plugin rule for background watch push delivery
+│   └── comms/SKILL.md      # Skill embedded in the binary and installed into agy and codex
 └── scripts/
+    ├── install.sh          # Build binary, replace ~/.local/bin/comms, and run comms install
     ├── e2e_test.sh         # Live 3-tool E2E test (claude, agy, and codex)
     └── e2e_matrix_test.sh  # Live multi-project and git-worktree E2E matrix
 ```
