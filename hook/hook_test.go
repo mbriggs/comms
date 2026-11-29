@@ -322,4 +322,22 @@ func TestCodexSessionStartRecordsHarnessSessionID(t *testing.T) {
 	if err != nil || ls.HarnessSessionID != "cx-thread-77" {
 		t.Fatalf("HarnessSessionID = %q (err=%v), want cx-thread-77", ls.HarnessSessionID, err)
 	}
+
+	// Verify UserPromptSubmit includes required hookEventName inside hookSpecificOutput.
+	_ = store.Deliver(pid, inbox.Message{From: "uds:/tmp/cc-socks/9.sock", FromName: "agy-1", Body: "hello codex"})
+	out.Reset()
+	if err := Run("codex", "user-prompt-submit", strings.NewReader(`{"session_id":"cx-thread-77","cwd":"/repo/codex","prompt":"check inbox"}`), &out, Config{
+		SessionsDir: sessionsDir,
+		CommsRoot:   commsRoot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid json: %v (%s)", err, out.String())
+	}
+	hso, _ := resp["hookSpecificOutput"].(map[string]any)
+	if hso["hookEventName"] != "UserPromptSubmit" || !strings.Contains(hso["additionalContext"].(string), "hello codex") {
+		t.Fatalf("unexpected codex user-prompt-submit output: %+v", resp)
+	}
 }

@@ -202,8 +202,13 @@ func runCodex(event string, raw []byte, out io.Writer, store *inbox.Store, cfg C
 			return writeJSON(out, map[string]any{})
 		}
 		formatted := inbox.FormatMessages(msgs)
+		hookEventName := "UserPromptSubmit"
+		if normalizeEvent(event) == "pre-tool-use" {
+			hookEventName = "PreToolUse"
+		}
 		return writeJSON(out, map[string]any{
 			"hookSpecificOutput": map[string]any{
+				"hookEventName":     hookEventName,
 				"additionalContext": formatted,
 			},
 			"systemMessage": fmt.Sprintf("[comms] Delivered %d peer message(s)", len(msgs)),
@@ -218,6 +223,15 @@ func runCodex(event string, raw []byte, out io.Writer, store *inbox.Store, cfg C
 			})
 		}
 		updateSessionActivity(cfg.SessionsDir, mcpPID, "idle", "idle", "")
+		// Dekker double-check: if a message arrived before status="idle" hit disk,
+		// comms mcp saw status="busy" and skipped codex queue; catch it here.
+		if msgs, _ = store.Drain(mcpPID); len(msgs) > 0 {
+			updateSessionActivity(cfg.SessionsDir, mcpPID, "busy", "active", "")
+			return writeJSON(out, map[string]any{
+				"decision": "block",
+				"reason":   inbox.FormatMessages(msgs),
+			})
+		}
 		return writeJSON(out, map[string]any{
 			"continue": true,
 		})

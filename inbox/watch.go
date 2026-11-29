@@ -29,7 +29,7 @@ func (s *Store) AcquireWatch(mcpPID, watcherPID int) (func(), error) {
 	}
 	pidPath := s.watchPIDPath(mcpPID)
 	pidStr := strconv.Itoa(watcherPID) + "\n"
-	if err := os.WriteFile(pidPath, []byte(pidStr), 0o600); err != nil {
+	if err := atomicWriteFile(pidPath, []byte(pidStr), 0o600); err != nil {
 		return nil, fmt.Errorf("write watch pid: %w", err)
 	}
 	release := func() {

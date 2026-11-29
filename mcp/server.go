@@ -271,14 +271,16 @@ func (s *Server) maybeNudgeIdleCodex(pid int) {
 	threadID := ls.HarnessSessionID
 	queueFn := s.opts.CodexQueueFn
 	go func() {
-		defer func() {
-			s.nudgeMu.Lock()
-			s.nudgeInFlight = false
-			s.nudgeMu.Unlock()
-		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = queueFn(ctx, threadID, "Check your comms inbox for a new peer message.")
+		err := queueFn(ctx, threadID, "Check your comms inbox for a new peer message.")
+		s.nudgeMu.Lock()
+		s.nudgeInFlight = false
+		if err != nil {
+			// Clear debounce so a subsequent message can retry immediately.
+			s.lastNudge = time.Time{}
+		}
+		s.nudgeMu.Unlock()
 	}()
 }
 
@@ -579,6 +581,16 @@ func (s *Server) toolSetAgentName(rawArgs json.RawMessage) (string, bool) {
 	now := time.Now().UnixMilli()
 
 	s.mu.Lock()
+	// Refresh hook-managed fields from disk so renaming never clobbers Status/CWD/Detail.
+	if onDisk, err := protocol.ReadSession(s.sessionsDir, s.rec.PID); err == nil {
+		s.rec.CWD = onDisk.CWD
+		s.rec.Status = onDisk.Status
+		s.rec.StatusUpdatedAt = onDisk.StatusUpdatedAt
+		s.rec.Tempo = onDisk.Tempo
+		s.rec.Detail = onDisk.Detail
+		s.rec.DetailSource = onDisk.DetailSource
+		s.rec.Needs = onDisk.Needs
+	}
 	s.rec.Name = newName
 	s.rec.NameSource = "user"
 	s.rec.NameSince = now

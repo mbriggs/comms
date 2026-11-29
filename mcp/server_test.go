@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -397,5 +399,90 @@ func TestCodexIdlePushInvokesCodexQueue(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for codex queue nudge")
+	}
+
+	// 3. Verify set_agent_name refreshes hook-managed fields (Status/Detail) from disk.
+	rec.Status = "busy"
+	rec.Detail = "active hook detail"
+	if err := protocol.WriteSession(sessionsDir, rec); err != nil {
+		t.Fatal(err)
+	}
+	if msg, isErr := srv.toolSetAgentName(json.RawMessage(`{"name":"codex-renamed"}`)); isErr {
+		t.Fatalf("toolSetAgentName failed: %s", msg)
+	}
+	afterRename, err := protocol.ReadSession(sessionsDir, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRename.Name != "codex-renamed" || afterRename.Status != "busy" || afterRename.Detail != "active hook detail" {
+		t.Fatalf("set_agent_name clobbered disk fields: %+v", afterRename)
+	}
+}
+
+func TestCodexQueueErrorClearsDebounce(t *testing.T) {
+	t.Parallel()
+	base, err := os.MkdirTemp("/tmp", "comms-codex-retry-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	var calls atomic.Int32
+	doneSecond := make(chan struct{}, 1)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = outR.Close()
+	})
+
+	srv, err := NewServer(Options{
+		Harness:     "codex",
+		CWD:         "/tmp/project",
+		Name:        "codex-retry",
+		SessionsDir: filepath.Join(base, "sessions"),
+		SocksDir:    filepath.Join(base, "socks"),
+		CommsRoot:   filepath.Join(base, "comms"),
+		In:          inR,
+		Out:         outW,
+		CodexQueueFn: func(_ context.Context, _, _ string) error {
+			n := calls.Add(1)
+			if n == 1 {
+				return errors.New("transient daemon error")
+			}
+			doneSecond <- struct{}{}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Cleanup)
+
+	pid := srv.Session().PID
+	if err := srv.store.SetHarnessSessionID(pid, "codex-thread-retry"); err != nil {
+		t.Fatal(err)
+	}
+
+	// First nudge fails; debounce should clear so a second message 50ms later retries immediately.
+	srv.handleInboundUser(protocol.UserFrame{
+		From:    "uds:/tmp/cc-socks/1.sock",
+		Message: protocol.MessageContent{Content: "first"},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Allow goroutine to release nudgeInFlight and clear lastNudge.
+	time.Sleep(50 * time.Millisecond)
+
+	srv.handleInboundUser(protocol.UserFrame{
+		From:    "uds:/tmp/cc-socks/1.sock",
+		Message: protocol.MessageContent{Content: "second"},
+	})
+	select {
+	case <-doneSecond:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("second nudge was suppressed after transient failure (calls=%d)", calls.Load())
 	}
 }

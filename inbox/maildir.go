@@ -425,7 +425,7 @@ func FormatMessages(msgs []Message) string {
 	return strings.TrimSpace(b.String())
 }
 
-// RegisterLocalSession saves a comms MCP session record for hook discovery.
+// RegisterLocalSession atomically saves a comms MCP session record for hook discovery.
 func (s *Store) RegisterLocalSession(ls LocalSession) error {
 	if err := os.MkdirAll(s.sessionsDir(), 0o700); err != nil {
 		return err
@@ -435,7 +435,7 @@ func (s *Store) RegisterLocalSession(ls LocalSession) error {
 		return err
 	}
 	path := filepath.Join(s.sessionsDir(), fmt.Sprintf("%d.json", ls.MCPPID))
-	return os.WriteFile(path, data, 0o600)
+	return atomicWriteFile(path, data, 0o600)
 }
 
 // GetLocalSession loads the local session record for mcpPID.
@@ -526,7 +526,38 @@ func (s *Store) BindConversation(convID string, mcpPID int) error {
 		return err
 	}
 	path := filepath.Join(s.bindingsDir(), sanitizeFilePart(convID)+".json")
-	return os.WriteFile(path, data, 0o600)
+	return atomicWriteFile(path, data, 0o600)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".comms-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ResolveMCPPID finds the live comms MCP server PID for a hook invocation.
