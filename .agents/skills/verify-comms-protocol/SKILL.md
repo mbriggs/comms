@@ -10,16 +10,21 @@ Use this skill whenever a change touches maildir delivery, Codex idle push nudge
 ## Coverage record
 
 - **Sync commit**: `1f2b98a`
-- **Model**: `verification/tla/CommsDelivery.tla` (`verification/tla/CommsDelivery.cfg`, `verification/tla/CommsDelivery.view.mjs`)
+- **Models**:
+  - `verification/tla/CommsDelivery.tla` (`CommsDelivery.cfg`, `CommsDelivery.view.mjs`) — Codex delivery, idle push wakeup, and flock-serialized session updates
+  - `verification/tla/CommsAgyWatch.tla` (`CommsAgyWatch.cfg`, `CommsAgyWatch.view.mjs`) — Antigravity `comms watch --once --agy` reactive wakeup and `Stop` hook re-arm
 - **Covered code**:
-  - `inbox/maildir.go`: `Deliver`, `Drain`
-  - `mcp/server.go`: `handleInboundUser`, `maybeNudgeIdleCodex`, `toolCheckInbox`, `toolSetAgentName`
-  - `hook/hook.go`: `runCodex` (`session-start`, `user-prompt-submit`, `stop`) and `updateSessionActivity`
+  - `inbox/maildir.go`: `Deliver`, `Drain`, `UpdateLocalSession`
+  - `inbox/watch.go`: `AcquireWatch`, `WatchState`
+  - `cmd/comms/main.go`: `cmdWatch`
+  - `mcp/server.go`: `handleInboundUser`, `maybeNudgeIdleCodex`, `toolCheckInbox`, `toolSetAgentName`, `toolSetStatus`
+  - `hook/hook.go`: `runCodex`, `runAgy`, `updateSessionActivity`
+  - `protocol/session.go`: `UpdateSession`, `ProcessMatches`
 
 Check whether your change touches any covered file since the sync commit:
 
 ```sh
-git diff --name-only 1f2b98a -- inbox/maildir.go mcp/server.go hook/hook.go
+git diff --name-only 1f2b98a -- inbox/maildir.go inbox/watch.go cmd/comms/main.go mcp/server.go hook/hook.go protocol/session.go
 ```
 
 If covered code changed, inspect the diff against `verification/tla/CommsDelivery.tla` before trusting a pass. Update the TLA+ actions so every indivisible step in the model still matches an indivisible step in the Go code. Move the sync commit above forward only after you confirm the model matches the code at the new commit.
@@ -33,13 +38,16 @@ If covered code changed, inspect the diff against `verification/tla/CommsDeliver
 ## Run the check
 
 ```sh
-./verification/check.sh
+./verification/check.sh          # runs both CommsDelivery and CommsAgyWatch
+./verification/check.sh delivery # Codex delivery + flock RMW model only
+./verification/check.sh agy      # Antigravity watch --once --agy + Stop re-arm model only
 ```
 
 Read every result using the `statechart` skill: read `~/.claude/skills/statechart/SKILL.md`, or `~/.agents/skills/statechart/SKILL.md` outside Claude Code (in Antigravity, `~/.gemini/config/skills/statechart/SKILL.md`), and follow it. If none of those files exist, read TLC's own output directly.
 
-Expected baseline:
-- **Exit code 0 — all rules hold**: `TypeOK`, `AtMostOnceDelivery`, `NoStrandedCodexMessage`, `DiskStatusMatchesIdle`, and `NoDeadlock` (73 states, 195 steps).
+Expected baseline at commit `1f2b98a`:
+- **`CommsDelivery` (exit code 0 — all rules hold)**: `TypeOK`, `AtMostOnceDelivery`, `NoStrandedCodexMessage`, `DiskStatusMatchesIdle`, and `NoDeadlock` (73 states, 195 steps).
+- **`CommsAgyWatch`**: `TypeOK`, `AtMostOnceDelivery`, `RearmBoundedPerTurn`, and `NoDeadlock` hold (81 states, 182 steps); `NoStrandedAgyMessageWhenArmed` has one documented latent trade-off (`verification/findings/latent/p4-agy-stop-continuation-can-skip-rearm.md`).
 - Previously fixed findings are archived under `verification/findings/fixed/`.
 
 ## Real bug vs. modeling error
